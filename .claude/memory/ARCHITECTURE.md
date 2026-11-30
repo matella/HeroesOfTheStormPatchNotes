@@ -26,8 +26,13 @@ Paths in this table are relative to the repository root.
 3. Normalize language-neutral structures and all 12 locale documents. Preserve
    unit/scaling data, native metadata and map-specific RFC 6902 overrides.
 4. Reconcile historical metadata with official Blizzard news/forum discoveries via
-   BlueTracker and approved archived official sources. Retain prior published
-   identities and explicit metadata-only records when text is unavailable.
+   the BlueTracker RSS feed (`https://www.bluetracker.gg/rss/heroes/`) and approved
+   archived official sources. A feed topic's 7+ digit number is the Blizzard article
+   ID, so content is fetched from `news.blizzard.com`, never from BlueTracker pages.
+   The feed holds only recent posts: previously published BlueTracker discoveries are
+   carried forward from the previous release (with their aliases and sources).
+   Retain prior published identities and explicit metadata-only records when text
+   is unavailable.
    Attach the retired service's patch IDs from `data/legacy-aliases.json` as aliases.
 5. Acquire referenced shared images, generate schemas, validate coverage and file
    closure, then package stable JSON and a deterministic archive in staging.

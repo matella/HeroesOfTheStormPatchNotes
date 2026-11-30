@@ -13,8 +13,11 @@ builds. Do not merge records by date alone. Preserve source content availability
 Use maintained HeroesToolChest v2 JSON and its published schemas rather than
 embedding a .NET extractor. Reconstruct all pinned JSON Patch dependencies before
 selecting live/public PTR output. Historical official notes come from the legacy
-version index plus paginated BlueTracker discovery and explicitly curated archived
-source URLs. Unrecoverable or unapproved text stays metadata-only.
+version index plus BlueTracker discovery and explicitly curated archived
+source URLs. (Amended 2026-11-30: BlueTracker now answers 403 to automated clients
+on its listing and topic pages, so discovery reads its RSS feed and fetches the
+official Blizzard article directly; patches that rotate out of the feed are carried
+forward from the previous release.) Unrecoverable or unapproved text stays metadata-only.
 
 Generate all 12 locales, share assets, and retain upstream raw structural fields to
 avoid discarding multi-form abilities, units and level scaling. English is not a

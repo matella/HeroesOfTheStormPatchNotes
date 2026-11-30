@@ -314,106 +314,128 @@ fn name_key(s: &str) -> String {
         .collect()
 }
 
+/// BlueTracker's RSS feed. Its HTML listing and topic pages answer 403 to automated clients,
+/// so discovery reads the feed and content comes from the official article it mirrors.
+const FEED: &str = "https://www.bluetracker.gg/rss/heroes/";
+
 #[derive(Clone)]
 struct Discovery {
+    /// Article-numbered topic alias; it names the patch when no build is known.
     alias: String,
+    /// Every US English topic alias announcing this patch, `alias` included.
+    aliases: Vec<String>,
     title: String,
     date: String,
+    /// Official Blizzard article the topic mirrors.
     url: String,
     channel: Channel,
 }
 fn discover(http: &Http) -> Result<Vec<Discovery>> {
-    let mut found = BTreeMap::new();
-    let patch_words = Regex::new(r"(?i)patch notes|balance patch|hotfix").expect("regex");
-    for page in 1..=50 {
-        let url = if page == 1 {
-            "https://www.bluetracker.gg/heroes/".into()
-        } else {
-            format!("https://www.bluetracker.gg/heroes/?page={page}")
-        };
-        let html = String::from_utf8(http.get(&url, false)?)?;
-        let doc = Html::parse_document(&html);
-        ensure!(
-            doc.select(&selector("table.topic-listing"))
-                .next()
-                .is_some(),
-            "BlueTracker listing layout changed"
-        );
-        let rows: Vec<_> = doc
-            .select(&selector("table.topic-listing tbody tr"))
-            .collect();
-        if rows.is_empty() {
-            break;
-        }
-        for row in rows {
-            let Some(link) = row.select(&selector("a.topic-link")).next() else {
-                continue;
-            };
-            let title = link
-                .value()
-                .attr("title")
-                .map(str::to_owned)
-                .unwrap_or_else(|| link.text().collect());
-            if !patch_words.is_match(&title) {
-                continue;
-            }
-            let href = link.value().attr("href").context("missing topic href")?;
-            // The US English blog mirror contains full articles; retain forum mirrors only
-            // where no blog alias exists. Regional aliases are not translated artificially.
-            if !href.contains("/us-en/") {
-                continue;
-            }
-            let url = Url::parse("https://www.bluetracker.gg")?
-                .join(href)?
-                .to_string();
-            let topic = href
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .context("invalid topic")?;
-            let number = topic.split('-').next().context("topic ID missing")?;
-            ensure!(
-                number.bytes().all(|b| b.is_ascii_digit()) && !number.is_empty(),
-                "invalid topic ID"
-            );
-            let alias = format!("bluetracker:us-en:{number}");
-            let date = topic_date(&title).or_else(|| {
-                row.select(&selector("time"))
-                    .next()
-                    .and_then(|t| t.value().attr("datetime"))
-                    .map(|d| d[..10.min(d.len())].to_string())
-            });
-            let Some(date) = date else {
-                anyhow::bail!("cannot determine date for {title}")
-            };
-            let channel = if title.to_lowercase().contains("ptr") {
-                Channel::Ptr
-            } else {
-                Channel::Live
-            };
-            found.insert(
-                alias.clone(),
-                Discovery {
-                    alias,
-                    title,
-                    date,
-                    url,
-                    channel,
-                },
-            );
-        }
-        // Pagination is driven by the page links, not by whether this page had patches.
-        let next = format!("?page={}", page + 1);
-        if !doc
-            .select(&selector("a[href]"))
-            .any(|a| a.value().attr("href") == Some(next.as_str()))
-        {
-            break;
-        }
-        ensure!(page < 50, "BlueTracker pagination exceeds safety bound");
-    }
+    let feed = String::from_utf8(http.get(FEED, false)?)?;
+    let found = parse_feed(&feed)?;
     ensure!(!found.is_empty(), "no patch topics discovered");
-    Ok(found.into_values().collect())
+    Ok(found)
+}
+/// Text of the first `<tag>` element in an RSS item, with XML escapes and CDATA resolved.
+fn feed_field(item: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let start = item.find(&open)? + open.len();
+    let len = item[start..].find(&format!("</{tag}>"))?;
+    let raw = item[start..start + len].trim();
+    let raw = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>"))
+        .map(str::to_owned);
+    Some(raw.unwrap_or_else(|| unescape_xml(&item[start..start + len]).trim().to_owned()))
+}
+fn unescape_xml(s: &str) -> String {
+    let entity = Regex::new(r"&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);").expect("regex");
+    entity
+        .replace_all(s, |c: &regex::Captures| {
+            let e = &c[1];
+            let code = if let Some(hex) = e.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok()
+            } else if let Some(dec) = e.strip_prefix('#') {
+                dec.parse().ok()
+            } else {
+                None
+            };
+            match (code.and_then(char::from_u32), e) {
+                (Some(ch), _) => ch.to_string(),
+                (None, "amp") => "&".into(),
+                (None, "lt") => "<".into(),
+                (None, "gt") => ">".into(),
+                (None, "quot") => "\"".into(),
+                (None, "apos") => "'".into(),
+                _ => c[0].to_string(),
+            }
+        })
+        .into_owned()
+}
+/// One announcement in the feed: (date, channel, title).
+type FeedKey = (String, ChannelKey, String);
+/// Its official article URL, once seen, and its topic aliases.
+type FeedTopics = (Option<String>, Vec<String>);
+/// Patch announcements in the feed. BlueTracker posts each US article both under its Blizzard
+/// article number and under a shorter blog-mirror number; the two become one discovery. A
+/// patch announced only under a mirror number is skipped, as its article cannot be reached.
+fn parse_feed(xml: &str) -> Result<Vec<Discovery>> {
+    ensure!(xml.contains("<rss"), "BlueTracker feed layout changed");
+    let patch_words = Regex::new(r"(?i)patch notes|balance patch|hotfix").expect("regex");
+    let region = Regex::new(r"^\[[A-Z]{2}\]\s*").expect("regex");
+    let topic = Regex::new(r"^https://www\.bluetracker\.gg/heroes/topic/us-en/(\d+)-[^/]*/?$")
+        .expect("regex");
+    let mut groups: BTreeMap<FeedKey, FeedTopics> = BTreeMap::new();
+    for item in xml.split("<item>").skip(1) {
+        let item = item.split("</item>").next().unwrap_or(item);
+        let (Some(title), Some(link)) = (feed_field(item, "title"), feed_field(item, "link"))
+        else {
+            bail!("BlueTracker feed item without title or link");
+        };
+        let title = region.replace(&title, "").into_owned();
+        if !patch_words.is_match(&title) {
+            continue;
+        }
+        // The US English blog mirror carries the full articles; regional aliases are not
+        // translated artificially.
+        let Some(number) = topic.captures(&link).map(|c| c[1].to_string()) else {
+            continue;
+        };
+        let date = topic_date(&title).or_else(|| {
+            feed_field(item, "pubDate")
+                .and_then(|d| chrono::DateTime::parse_from_rfc2822(&d).ok())
+                .map(|d| d.date_naive().to_string())
+        });
+        let Some(date) = date else {
+            bail!("cannot determine date for {title}")
+        };
+        let ptr = title.to_lowercase().contains("ptr");
+        let entry = groups.entry((date, ChannelKey(ptr), title)).or_default();
+        if entry.0.is_none() {
+            entry.0 = article_key(&link);
+        }
+        entry.1.push(format!("bluetracker:us-en:{number}"));
+    }
+    let mut found = Vec::new();
+    for ((date, ChannelKey(ptr), title), (article, mut aliases)) in groups {
+        let Some(url) = article else {
+            eprintln!("skip {title}: no Blizzard article number in its BlueTracker topics");
+            continue;
+        };
+        let number = url.rsplit('/').next().context("article number")?;
+        let alias = format!("bluetracker:us-en:{number}");
+        aliases.sort();
+        aliases.dedup();
+        found.push(Discovery {
+            alias,
+            aliases,
+            title,
+            date,
+            url,
+            channel: if ptr { Channel::Ptr } else { Channel::Live },
+        });
+    }
+    Ok(found)
 }
 fn topic_date(title: &str) -> Option<String> {
     let r=Regex::new(r"(?i)(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),?\s+(\d{4})").ok()?;
@@ -567,7 +589,9 @@ pub fn acquire(
         .iter()
         .filter(|t| t.channel == Channel::Live || Some(t.date.as_str()) == latest_ptr)
     {
-        let prior_alias = previous.iter().find(|p| p.aliases.contains(&t.alias));
+        let prior_alias = previous
+            .iter()
+            .find(|p| t.aliases.iter().any(|a| p.aliases.contains(a)));
         let cycle = if t.channel == Channel::Ptr {
             ptr_cycle(
                 &t.date,
@@ -591,7 +615,7 @@ pub fn acquire(
         let build = build_from_article(&html);
         // Match an existing alias/article only when this is not a conflicting known build.
         let known = records.iter().find(|p| {
-            p.aliases.contains(&t.alias)
+            t.aliases.iter().any(|a| p.aliases.contains(a))
                 || (p.channel == t.channel
                     && p.date == t.date
                     && p.sources.iter().any(|s| Some(s.url.clone()) == official)
@@ -612,7 +636,7 @@ pub fn acquire(
         };
         records.push(Patch {
             id,
-            aliases: vec![t.alias.clone()],
+            aliases: t.aliases.clone(),
             name: t.title.clone(),
             channel: t.channel.clone(),
             patch_type,
@@ -642,7 +666,47 @@ pub fn acquire(
             contents: BTreeMap::from([("enus".into(), content)]),
         });
     }
+    let ptr_superseded = |p: &Patch| {
+        latest_ptr.is_some()
+            || p.cycle_version
+                .as_deref()
+                .is_some_and(|c| release_line(&game.version) >= release_line(c))
+    };
+    carry_forward(&mut records, previous, ptr_superseded);
     reconcile(records, previous)
+}
+/// The feed lists only recent announcements, so previously published BlueTracker discoveries
+/// are kept once they rotate out of it: their topic aliases and sources stay on the record that
+/// holds their ID, and a patch no current record holds is kept as published. A PTR patch is
+/// dropped once `superseded` (a newer PTR is announced or its cycle reached live).
+fn carry_forward(
+    records: &mut Vec<Patch>,
+    previous: &[Patch],
+    superseded: impl Fn(&Patch) -> bool,
+) {
+    let topic_alias = |a: &&String| a.starts_with("bluetracker:");
+    for p in previous
+        .iter()
+        .filter(|p| p.aliases.iter().any(|a| topic_alias(&a)))
+    {
+        if let Some(r) = records.iter_mut().find(|r| r.id == p.id) {
+            r.aliases
+                .extend(p.aliases.iter().filter(topic_alias).cloned());
+            r.aliases.sort();
+            r.aliases.dedup();
+            for s in &p.sources {
+                if !r.sources.iter().any(|x| x.url == s.url) {
+                    r.sources.push(s.clone());
+                }
+            }
+        } else if !records
+            .iter()
+            .any(|r| r.aliases.iter().any(|a| p.aliases.contains(a)))
+            && !(p.channel == Channel::Ptr && superseded(p))
+        {
+            records.push(p.clone());
+        }
+    }
 }
 fn reconcile(records: Vec<Patch>, previous: &[Patch]) -> Result<Vec<Patch>> {
     // Blog/forum mirror aliases of the same article/date are reconciled explicitly, including
@@ -1060,5 +1124,96 @@ mod canonical_identity_tests {
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].id, "source:stable");
         assert_eq!(output[0].build.as_deref(), Some("10"));
+    }
+
+    const FEED_SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Heroes of the Storm - BlueTracker</title>
+<item><title>[EU] Heroes of the Storm Live Patch Notes - November 23, 2026</title><link>https://www.bluetracker.gg/heroes/topic/eu-en/7214-heroes-of-the-storm-live-patch-notes-november-23-2026/</link><pubDate>Mon, 23 Nov 2026 18:42:28 +0000</pubDate></item>
+<item><title>[US] Heroes of the Storm Live Patch Notes - November 23, 2026</title><link>https://www.bluetracker.gg/heroes/topic/us-en/68291-heroes-of-the-storm-live-patch-notes-november-23-2026/</link><pubDate>Mon, 23 Nov 2026 18:09:47 +0000</pubDate></item>
+<item><title>[US] Heroes of the Storm Live Patch Notes - November 23, 2026</title><link>https://www.bluetracker.gg/heroes/topic/us-en/24315644-heroes-of-the-storm-live-patch-notes-november-23-2026/</link><pubDate>Mon, 23 Nov 2026 18:09:18 +0000</pubDate></item>
+<item><title>[US] Heroes of the Storm PTR Patch Notes - November 9, 2026</title><link>https://www.bluetracker.gg/heroes/topic/us-en/24317084-heroes-of-the-storm-ptr-patch-notes-november-9-2026/</link><pubDate>Mon, 09 Nov 2026 18:00:00 +0000</pubDate></item>
+<item><title>[US] Xal&#8217;atath has joined Heroes of the Storm!</title><link>https://www.bluetracker.gg/heroes/topic/us-en/24300000-xalatath/</link><pubDate>Mon, 21 Sep 2026 18:00:00 +0000</pubDate></item>
+<item><title>[US] Hotfix &amp; Patch Notes</title><link>https://www.bluetracker.gg/heroes/topic/us-en/24299999-hotfix/</link><pubDate>Tue, 15 Sep 2026 18:00:00 +0000</pubDate></item>
+<item><title>[US] Heroes of the Storm Balance Patch Notes - May 11, 2026</title><link>https://www.bluetracker.gg/heroes/topic/us-en/66353-heroes-of-the-storm-balance-patch-notes-may-11-2026/</link><pubDate>Mon, 11 May 2026 18:00:00 +0000</pubDate></item>
+</channel></rss>"#;
+    #[test]
+    fn feed_pairs_mirror_topics_with_their_official_article() {
+        let found = parse_feed(FEED_SAMPLE).unwrap();
+        let live = found
+            .iter()
+            .find(|d| d.date == "2026-11-23")
+            .expect("live patch");
+        assert_eq!(live.alias, "bluetracker:us-en:24315644");
+        assert_eq!(
+            live.aliases,
+            vec!["bluetracker:us-en:24315644", "bluetracker:us-en:68291"]
+        );
+        assert_eq!(live.url, "https://news.blizzard.com/en-us/article/24315644");
+        assert_eq!(
+            live.title,
+            "Heroes of the Storm Live Patch Notes - November 23, 2026"
+        );
+        assert_eq!(live.channel, Channel::Live);
+        let ptr = found.iter().find(|d| d.date == "2026-11-09").unwrap();
+        assert_eq!(ptr.channel, Channel::Ptr);
+        // Undated titles fall back to the publication date; escapes are resolved.
+        let hotfix = found.iter().find(|d| d.date == "2026-09-15").unwrap();
+        assert_eq!(hotfix.title, "Hotfix & Patch Notes");
+        // Non-patch posts, regional mirrors and mirror-only patches are skipped.
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|d| !d.date.starts_with("2026-05")));
+    }
+    #[test]
+    fn feed_layout_change_fails_loudly() {
+        assert!(parse_feed("<html>Forbidden</html>").is_err());
+        assert!(parse_feed("<rss><item><title>Patch Notes</title></item></rss>").is_err());
+    }
+    #[test]
+    fn published_discoveries_survive_rotating_out_of_the_feed() {
+        let old = mirror(
+            "source:bluetracker:us-en:23667537",
+            None,
+            FORUM_MAY,
+            "officialMirror",
+        );
+        let mut indexed = mirror(
+            "live:83632",
+            Some("83632"),
+            "https://news.blizzard.com/en-us/article/23591147",
+            "official",
+        );
+        indexed.aliases = vec!["patchversions:83632".into()];
+        let mut published = indexed.clone();
+        published.aliases = vec!["bluetracker:us-en:48173".into()];
+        published.sources.push(Source {
+            url: "https://www.bluetracker.gg/heroes/topic/us-en/23591147-x/".into(),
+            authority: "officialMirror".into(),
+            status: "available".into(),
+        });
+        let mut stale_ptr = mirror(
+            "source:bluetracker:us-en:24317084",
+            None,
+            "https://news.blizzard.com/en-us/article/24317084",
+            "official",
+        );
+        stale_ptr.channel = Channel::Ptr;
+        let previous = vec![old, published, stale_ptr.clone()];
+        let mut records = vec![indexed];
+        carry_forward(&mut records, &previous, |_| true);
+        let ids: Vec<_> = records.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["live:83632", "source:bluetracker:us-en:23667537"]);
+        assert_eq!(
+            records[0].aliases,
+            vec!["bluetracker:us-en:48173", "patchversions:83632"]
+        );
+        assert_eq!(records[0].sources.len(), 2);
+        // An unsuperseded PTR is kept; a rediscovered patch is not duplicated.
+        let mut records = vec![stale_ptr.clone()];
+        records[0].id = "ptr:99".into();
+        carry_forward(&mut records, &[stale_ptr.clone()], |_| false);
+        assert_eq!(records.len(), 1);
+        let mut records = Vec::new();
+        carry_forward(&mut records, &[stale_ptr], |_| false);
+        assert_eq!(records.len(), 1);
     }
 }

@@ -7,8 +7,9 @@
   Preserve Blizzard attribution: Heroes of the Storm and related game assets are
   Blizzard Entertainment property. This project claims no ownership of game assets.
 - heroespatchnotes/heroes-patch-data: MIT historical release metadata and source links.
-- BlueTracker and linked Blizzard news/forum posts: existing official-note discovery
-  path; retain source URLs and distinguish official content from its mirror.
+- BlueTracker RSS feed and the Blizzard news posts it mirrors: official-note
+  discovery path (topic numbers only; article text comes from news.blizzard.com);
+  retain source URLs and distinguish official content from its mirror.
 - Fixed Internet Archive captures of the same official Blizzard posts may recover
   broken historical URLs. They are not new authored community notes.
 - Archived HeroesPatchNotes/community reports: retain metadata/source links pending

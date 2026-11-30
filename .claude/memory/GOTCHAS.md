@@ -8,6 +8,15 @@ verify assets through `GET releases/{id}` before promotion. This caused the firs
 real nightly publication failure; the corrected path and retry behavior have
 regression coverage. See [hosted verification](../../docs/nightly-verification.md).
 
+## BlueTracker blocks automated page fetches
+
+Since 2026-11-23 BlueTracker answers 403 to the producer on `/heroes/` listings and
+`/heroes/topic/...` pages; only `/rss/heroes/` answers. Do not reintroduce page
+scraping. Discovery pairs each patch's article-numbered (7+ digit) US topic with its
+short blog-mirror topic and fetches the official article. A fresh build without
+`--previous` sees only the feed's recent window, so nightly runs must keep passing
+the published `patches.json`.
+
 ## Dataset identity and publication
 
 Semantic `datasetVersion` is derived from payload hashes. Archive identity also
